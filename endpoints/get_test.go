@@ -2,8 +2,10 @@ package endpoints
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/julienschmidt/httprouter"
@@ -353,5 +355,71 @@ func TestGetHandler(t *testing.T) {
 
 		// Reset log
 		hook.Reset()
+	}
+}
+
+// TestGetHandlerContentLength uses a real server because net/http only switches to chunked encoding,
+// which drops the Content-Length header, for larger bodies sent over a connection.
+func TestGetHandlerContentLength(t *testing.T) {
+	largeValue := strings.Repeat("a", 100*1024)
+
+	testCases := []struct {
+		desc         string
+		storedData   string
+		expectedBody string
+	}{
+		{
+			desc:         "small JSON",
+			storedData:   `json{"field":"value"}`,
+			expectedBody: `{"field":"value"}`,
+		},
+		{
+			desc:         "large JSON",
+			storedData:   `json{"field":"` + largeValue + `"}`,
+			expectedBody: `{"field":"` + largeValue + `"}`,
+		},
+		{
+			desc:         "large XML",
+			storedData:   "xml<tag>" + largeValue + "</tag>",
+			expectedBody: "<tag>" + largeValue + "</tag>",
+		},
+		{
+			desc:         "multi-byte characters are counted in bytes",
+			storedData:   `json{"field":"é€"}`,
+			expectedBody: `{"field":"é€"}`,
+		},
+		{
+			desc:         "empty body",
+			storedData:   "xml",
+			expectedBody: "",
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.desc, func(t *testing.T) {
+			backend, err := backends.NewMemoryBackendWithValues(map[string]string{"any-key": test.storedData})
+			if !assert.NoError(t, err) {
+				return
+			}
+			mockMetrics := metricstest.CreateMockMetrics()
+			m := &metrics.Metrics{MetricEngines: []metrics.CacheMetrics{&mockMetrics}}
+			router := httprouter.New()
+			router.GET("/cache", NewGetHandler(backend, m, true, 0))
+			server := httptest.NewServer(router)
+			defer server.Close()
+
+			resp, err := http.Get(server.URL + "/cache?uuid=any-key")
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+
+			assert.NoError(t, err)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, int64(len(test.expectedBody)), resp.ContentLength)
+			assert.Empty(t, resp.TransferEncoding)
+			assert.Equal(t, test.expectedBody, string(body))
+		})
 	}
 }
